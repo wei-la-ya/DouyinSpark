@@ -3,7 +3,7 @@
 服务端占位符：__TITLE__ __TOKEN__ __DATA__ __PREFIX__ __COOKIE_REQUIRED__ __COOKIE_PLACEHOLDER__ __SUBMIT_LABEL__
 """
 
-_SETUP_PAGE_HTML = """<!doctype html>
+_SETUP_PAGE_HTML = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
@@ -233,7 +233,7 @@ _SETUP_PAGE_HTML = """<!doctype html>
     scanRefresh.addEventListener('click', () => requestQr('__PREFIX__/api/scan/refresh/__TOKEN__', '正在刷新二维码...'));
     smsSubmit.addEventListener('click', async () => {
       const code = smsCode.value.trim();
-      if (!/^\\d{4,8}$/.test(code)) { scanStatus.textContent = '请输入 4 到 8 位短信验证码。'; return; }
+      if (!/^\d{4,8}$/.test(code)) { scanStatus.textContent = '请输入 4 到 8 位短信验证码。'; return; }
       smsSubmit.disabled = true;
       try {
         const response = await fetch('__PREFIX__/api/scan/sms/__TOKEN__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
