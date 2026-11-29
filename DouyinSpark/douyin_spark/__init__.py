@@ -50,6 +50,7 @@ async def spark(bot: Bot, ev: Event) -> None:
         for item in result["successes"]:
             lines.extend(f"已续过跳过：{name}" for name in item["skipped"])
             lines.extend(f"昵称变更：{name}" for name in item["renames"])
+            lines.extend(f"部分失败：{err}" for err in item.get("errors") or [])
         for item in result["failures"]:
             lines.append(f"失败：{item['account_name']}（{item['message']}）")
         await bot.send("\n".join(lines))
@@ -86,10 +87,13 @@ async def add_account(bot: Bot, ev: Event) -> None:
     # 后者让 send_msg_to_master 把聚合汇总也送达（不订阅主人用户 → 无人收到汇总）
     await gs_subscribe.add_subscribe("session", "抖音续火结果", ev)
     await gs_subscribe.add_subscribe("session", "主人用户", ev)
+    # 同一个抖音号再次添加 = 更新 Cookie（按 self_uid 去重），这里只做提示
+    existing = await DyAccount.list_accounts(ev.user_id, ev.bot_id)
+    action_text = "添加账号（同一个抖音号再次添加会更新 Cookie，不会重复）" if existing else "添加账号"
     if external_base_url():
-        return await external_setup_flow(bot, ev, action_text="添加账号")
+        return await external_setup_flow(bot, ev, action_text=action_text)
     url, minutes = await create_setup_link(ev.user_id, ev.bot_id)
-    await send_setup_link(bot, ev, url, minutes, "添加账号")
+    await send_setup_link(bot, ev, url, minutes, action_text)
 
 
 @sv.on_fullmatch("账号列表")
@@ -286,13 +290,14 @@ async def daily_spark_job() -> None:
     by_user: dict[tuple[str, str], dict] = {}
     for item in result["successes"]:
         key = (item["user_id"], item["bot_id"])
-        entry = by_user.setdefault(key, {"sent": 0, "skipped": [], "renames": [], "failures": []})
+        entry = by_user.setdefault(key, {"sent": 0, "skipped": [], "renames": [], "errors": [], "failures": []})
         entry["sent"] += item["sent"]
         entry["skipped"].extend(item["skipped"])
         entry["renames"].extend(item["renames"])
+        entry["errors"].extend(item.get("errors") or [])
     for item in result["failures"]:
         key = (item["user_id"], item["bot_id"])
-        entry = by_user.setdefault(key, {"sent": 0, "skipped": [], "renames": [], "failures": []})
+        entry = by_user.setdefault(key, {"sent": 0, "skipped": [], "renames": [], "errors": [], "failures": []})
         entry["failures"].append(item)
 
     for (user_id, bot_id), entry in by_user.items():
@@ -301,31 +306,42 @@ async def daily_spark_job() -> None:
             lines.append(f"成功发送：{entry['sent']} 条")
         lines.extend(f"已续过跳过：{n}" for n in entry["skipped"])
         lines.extend(f"昵称变更：{n}" for n in entry["renames"])
+        lines.extend(f"部分失败：{err}" for err in entry["errors"])
         lines.extend(f"失败：{f['account_name']}（{f['message']}）" for f in entry["failures"])
         await _push_result_to_user(user_id, bot_id, lines)
 
     # 主人汇总
+    skip_total = sum(len(s.get("skipped", [])) for s in result["successes"])
+    partial = [(s, err) for s in result["successes"] for err in (s.get("errors") or [])]
     summary = [
         "抖音自动续火汇总",
         f"总发送：{result['sent']} 条",
         f"成功账号：{len(result['successes'])} 个",
         f"失败账号：{len(result['failures'])} 个",
+        f"跳过（今日已续）：{skip_total} 个",
     ]
+    if partial:
+        summary.append(f"部分目标失败：{len(partial)} 个")
     if result["failures"]:
         summary.append("失败明细：")
         summary.extend(f"- [{f['user_id']}] {f['account_name']}：{f['message']}" for f in result["failures"])
+    if partial:
+        summary.append("部分失败明细：")
+        summary.extend(f"- [{s['user_id']}] {s['account_name']}：{err}" for s, err in partial)
     await send_msg_to_master("\n".join(summary))
     # 落地诊断：把 sent / failures / skipped 打到日志，下次续火无消息时据此排查
-    skip_total = sum(len(s.get("skipped", [])) for s in result["successes"])
     logger.info(
         f"[DouyinSpark] 定时续火完成：发送 {result['sent']} 条 | "
-        f"跳过 {skip_total} 个 | 失败账号 {len(result['failures'])} 个"
+        f"跳过 {skip_total} 个 | 失败账号 {len(result['failures'])} 个 | "
+        f"部分失败目标 {len(partial)} 个"
     )
     for f in result["failures"]:
         logger.warning(f"[DouyinSpark] 失败账号 [{f['user_id']}] {f['account_name']}: {f['message']}")
     for s in result["successes"]:
         if s.get("skipped"):
             logger.info(f"[DouyinSpark] 跳过目标 [{s['account_name']}]: {', '.join(s['skipped'])}")
+        for err in s.get("errors") or []:
+            logger.warning(f"[DouyinSpark] 部分失败 [{s['account_name']}]: {err}")
 
 
 def _register_spark_job() -> None:

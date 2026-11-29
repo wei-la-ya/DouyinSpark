@@ -158,30 +158,71 @@ def _render_setup_page(token: str, initial: Dict[str, Any], editing: bool) -> st
 # ===================== 扫码登录（纯 API） =====================
 
 
-async def _persist_login_to_db(token: str, session_obj: Any) -> None:
+async def _persist_login_to_db(token: str, session_obj: Any) -> Optional[DyAccount]:
     """登录成功后立即入库 Cookie + 账号名。
 
-    幂等：同一会话只入库一次；第二次调用跳过。新增场景（QR / SMS）调用此函数即可，
-    返回时 name / uid 已在数据库，account_id 写入 session，前端不再需要手动提交 Cookie。
+    幂等：同一会话只入库一次（login_persisted 标记），重复轮询直接跳过。
+    新增场景（QR / SMS）调用此函数即可，返回时 Cookie 已在数据库，account_id 写入 session。
+    编辑场景（dy修改账号）重新扫码 = 只刷新该账号的 Cookie，不新增行、不动别名/模板/目标。
+
+    去重：同一个抖音号（self_uid）再次登录 = 更新该行 Cookie，
+    不再插入新行，也不会因为别名相同而报「已存在名为 xx 的账号」。
     """
     setup_session = _get_session(token)
     if setup_session is None or session_obj.cookies is None:
-        return
-    # 已入库过（编辑场景或重复轮询），跳过
-    if setup_session.get("account_id") is not None:
-        return
+        return None
+    # 已入库过（重复轮询），跳过
+    if setup_session.get("login_persisted"):
+        return None
+    user_id = setup_session["user_id"]
+    bot_id = setup_session["bot_id"]
+    cookies = json.dumps(session_obj.cookies, ensure_ascii=False)
+    self_uid = str(getattr(session_obj, "uid", "") or "").strip()
+    if not self_uid:
+        # 短信登录拿不到 profile/self：用 passport 接口反查，失败则退化为按别名去重
+        try:
+            from ..utils.external import _extract_self_uid
+
+            self_uid = await _extract_self_uid(session_obj.cookies)
+        except Exception as e:
+            logger.warning(f"[DouyinSpark] 登录后探测 self_uid 失败，退化为按别名去重: {e}")
+            self_uid = ""
+
+    existing_id = setup_session.get("account_id")
+    if existing_id is not None:
+        # 编辑模式：把新 Cookie 写回原账号
+        accounts = await DyAccount.list_accounts(user_id, bot_id)
+        me = next((a for a in accounts if a.id == existing_id), None)
+        if me is None:
+            return None
+        await DyAccount.update_account(existing_id, user_id, me.name, cookies, me.message_template)
+        if self_uid and self_uid != me.self_uid:
+            await DyAccount.update_self_uid(existing_id, self_uid)
+        setup_session["login_persisted"] = True
+        setup_session["account_created"] = False
+        logger.info(
+            f"[DouyinSpark] 修改账号已刷新 Cookie account_id={existing_id} self_uid={self_uid or '-'}"
+        )
+        return me
+
     api_name = (session_obj.screen_name or "").strip() or "未命名抖音账号"
-    account = await DyAccount.add_account(
-        setup_session["user_id"],
-        setup_session["bot_id"],
+    account, created = await DyAccount.add_account(
+        user_id,
+        bot_id,
         api_name[:40],
-        json.dumps(session_obj.cookies, ensure_ascii=False),
+        cookies,
         "",
+        self_uid=self_uid,
+        cookie_only=True,  # 只刷新 Cookie/self_uid，保留已有别名、模板、续火目标
     )
     setup_session["account_id"] = account.id
+    setup_session["account_created"] = created
+    setup_session["login_persisted"] = True
     logger.info(
-        f"[DouyinSpark] 登录成功已入库 token={token[:8]}... account_id={account.id} name={api_name!r}"
+        f"[DouyinSpark] 登录成功已{'新增' if created else '更新'}入库 token={token[:8]}... "
+        f"account_id={account.id} name={account.name!r} self_uid={self_uid or '-'}"
     )
+    return account
 
 
 @app.post(PAGE_PREFIX + "/api/scan/start/{token}", include_in_schema=False)
@@ -239,13 +280,19 @@ async def scan_status(token: str) -> JSONResponse:
         scan_sessions.pop(token, None)
         return _ok(status="error", message=message)
     if scan.status == "success":
-        await _persist_login_to_db(token, scan)
+        account = await _persist_login_to_db(token, scan)
         setup_session = _get_session(token) or {}
+        created = setup_session.get("account_created", True)
         return _ok(
             status="success",
-            name=scan.screen_name or "",
+            name=(account.name if account is not None else scan.screen_name) or "",
             accountId=setup_session.get("account_id"),
-            message="登录成功，Cookie 已自动入库。请填写下方消息模板/邮箱/好友后保存。",
+            updated=not created,
+            message=(
+                "登录成功，Cookie 已自动入库。请填写下方消息模板/邮箱/好友后保存。"
+                if created
+                else "这个抖音账号之前已经添加过，本次直接更新了 Cookie（别名、模板、已选好友保持不变）。请确认下方配置后保存。"
+            ),
         )
     if scan.status == "sms":
         return _ok(status="sms", message=scan.message or "请输入短信验证码。")
@@ -310,14 +357,20 @@ async def sms_submit(token: str, request: Request) -> JSONResponse:
     code = str(body.get("code", "")).strip()
     try:
         await session.submit_code(code)
-        await _persist_login_to_db(token, session)
+        account = await _persist_login_to_db(token, session)
         setup_session = _get_session(token) or {}
-        logger.info(f"[DouyinSpark] 短信登录成功并入库")
+        created = setup_session.get("account_created", True)
+        logger.info("[DouyinSpark] 短信登录成功并入库")
         return _ok(
             status="success",
-            name=session.screen_name or "",
+            name=(account.name if account is not None else session.screen_name) or "",
             accountId=setup_session.get("account_id"),
-            message="短信登录成功，Cookie 已自动入库。请填写下方消息模板/邮箱/好友后保存。",
+            updated=not created,
+            message=(
+                "短信登录成功，Cookie 已自动入库。请填写下方消息模板/邮箱/好友后保存。"
+                if created
+                else "这个抖音账号之前已经添加过，本次直接更新了 Cookie（别名、模板、已选好友保持不变）。请确认下方配置后保存。"
+            ),
         )
     except Exception as e:
         return _fail(str(e))
@@ -391,8 +444,30 @@ async def save_setup(token: str, request: Request) -> JSONResponse:
     if not name or len(name) > 40:
         return _fail("账号名称必填且不能超过 40 个字符")
     accounts = await DyAccount.list_accounts(session["user_id"], session["bot_id"])
-    if any(a.name == name and a.id != session["account_id"] for a in accounts):
-        return _fail(f"已存在名为“{name}”的账号")
+    me = next((a for a in accounts if a.id == session["account_id"]), None)
+    if me is None:
+        return _fail("账号不存在，请重新发送修改命令")
+
+    # 同名冲突：只有「确认是另一个抖音号」时才拦；同一个号重复添加一律放行（更新 Cookie）
+    clash = next((a for a in accounts if a.name == name and a.id != me.id), None)
+    duplicate_note = ""
+    if clash is not None:
+        clash_uid = clash.self_uid
+        if not clash_uid and me.self_uid:
+            # 老版本遗留行没有缓存 self_uid：拿它的 Cookie 反查一次，判断是不是同一个号
+            try:
+                from ..utils.external import _extract_self_uid
+
+                clash_uid = await _extract_self_uid(json.loads(clash.cookies))
+            except Exception as e:
+                logger.warning(f"[DouyinSpark] 反查同名旧账号 self_uid 失败: {e}")
+                clash_uid = ""
+        if clash_uid and me.self_uid and clash_uid != me.self_uid:
+            return _fail(
+                f"已存在名为“{name}”的账号，且是另一个抖音号。"
+                f"请换个名字，或发送「dy修改账号 {name}」直接更新那个账号的 Cookie。"
+            )
+        duplicate_note = f"（另有同名旧记录，确认重复可发送「dy删除账号 {name}」清理）"
 
     message_template = str(body.get("messageTemplate", "")).strip()
     try:
@@ -419,13 +494,10 @@ async def save_setup(token: str, request: Request) -> JSONResponse:
         ]
 
     try:
-        account = next((a for a in accounts if a.id == session["account_id"]), None)
-        if account is None:
-            return _fail("账号不存在，请重新发送修改命令")
         # 只更新 name + message_template，cookies 保持登录时入库的版本不动
         await DyAccount.update_account(
             session["account_id"], session["user_id"], name,
-            account.cookies,  # 保留原 cookie
+            me.cookies,  # 保留原 cookie
             message_template,
         )
         account_id = session["account_id"]
@@ -448,4 +520,4 @@ async def save_setup(token: str, request: Request) -> JSONResponse:
         old_scan.cancel()
         await old_scan.aclose()
     logger.info(f"[DouyinSpark] 用户 {session['user_id']} 配置账号「{name}」{target_note}")
-    return _ok(message=f"账号已配置{target_note}。现在可以关闭此页面。")
+    return _ok(message=f"账号已配置{target_note}。现在可以关闭此页面。{duplicate_note}")

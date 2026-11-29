@@ -212,6 +212,7 @@ class QrLoginSession:
         self.status = "idle"
         self.qr = ""
         self.screen_name = ""
+        self.uid = ""
         self.message = ""
         self.cookies: Optional[list[dict[str, str]]] = None
         self.error: Optional[str] = None
@@ -502,20 +503,26 @@ class QrLoginSession:
                 # 注：/passport/account/info/v2/ 返回的是登录会话建立那一刻的快照，
                 # 用户改过昵称后接口仍返回旧值，必须用 profile/self 接口
                 name = ""
+                uid = ""
                 try:
                     info = await self.call("/aweme/v1/web/user/profile/self/", None, None)
                     user_data = (info or {}).get("user") or {}
                     if user_data.get("nickname"):
                         name = str(user_data["nickname"])
+                    # 同一抖音号的稳定标识：入库时按它去重（重复添加=更新 Cookie）
+                    if user_data.get("uid"):
+                        uid = str(user_data["uid"])
                 except (httpx.HTTPError, RuntimeError):
                     # fallback：回落到 user_data
                     ud = d.get("user_data") or {}
                     name = str(ud.get("screen_name") or ud.get("name") or "")
+                    uid = str(ud.get("uid") or ud.get("user_id") or "")
                 self.cookies = [
                     {"name": n, "value": value, "domain": ".douyin.com", "path": "/"}
                     for n, value in self.jar.store.items()
                 ]
                 self.screen_name = name
+                self.uid = uid
                 self.status = "success"
                 self.message = "登录成功"
                 return

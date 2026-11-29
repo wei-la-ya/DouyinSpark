@@ -31,6 +31,7 @@ class AccountResult(TypedDict):
     sent: int
     renames: List[str]
     skipped: List[str]
+    errors: List[str]
 
 
 class SparkResult(TypedDict):
@@ -185,7 +186,7 @@ async def _run_account(account: DyAccount) -> AccountResult:
                         sender_uid=self_uid or None,
                         template_b64=template_b64,
                         cookies=cookie_list,
-                        device_id=device_id,
+                        device_id=account.self_uid or "0",
                     )
                     await DyTarget.update_target_conversation(
                         target.id, str(profile["uid"]), str(created["conversation_id"]), str(created["conversation_short_id"]), str(created.get("ticket", ""))
@@ -291,4 +292,5 @@ async def _run_account(account: DyAccount) -> AccountResult:
         "sent": sent,
         "renames": renames,
         "skipped": skipped,
+        "errors": target_errors,
     }

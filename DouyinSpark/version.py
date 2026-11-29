@@ -1,1 +1,1 @@
-DouyinSpark_version = "1.0.0"
+DouyinSpark_version = "1.0.1"

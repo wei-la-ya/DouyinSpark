@@ -18,6 +18,8 @@ from urllib.parse import quote, urljoin
 
 import httpx
 
+from gsuid_core.logger import logger
+
 from .abogus import gen_ms_token, gen_verify_fp, sign_abogus
 from .im_proto import (
     build_create_conversation_body,
@@ -152,32 +154,44 @@ async def post_im_proto(
         parsed = parse_im_response(bytes_)
     except Exception as error:
         raise DouyinApiError(f"{action}：响应解析失败（{error}）", kind="parse") from error
-    # 抖音 IM send/create 响应：f1=status_code，0=OK，100=业务错误（带 status_message）
-    # 注意：错误响应里 f1=100、f4=status_message=StatusCode_130，不能只看 status_message=="OK"
-    if parsed.get("status_code", 0) != 0 or parsed.get("status_message") != "OK":
-        detail = parsed.get("status_message") or "未知错误"
-        err_code = parsed.get("error_code") or 0
-        extra = parsed.get("extra_info") or {}
-        extra_code = extra.get("status_code") if isinstance(extra, dict) else None
-        # 异步风控详情（有时 message_data.message_info.extra_info 内嵌 status_code=7905）
-        if isinstance(extra_code, int) and extra_code >= 1000:
-            # 异步风控拒绝 - 用 extra_code 报错
-            extra_tip = ""
+    # 抖音 IM send/create 响应判定：
+    # f1 在成功响应里并不可靠（send 会回显 cmd=100、create 回显 609，不是 status_code），
+    # 唯一稳定的成功标志是 f4 status_message == "OK"。
+    # 真实失败有两种：f4 != "OK"（如 StatusCode_130），或 f6.message_data.message_info.extra_info
+    # 里带异步风控状态码（如 7905「你已不在群聊内」）。
+    # 旧逻辑用 `status_code != 0` 判失败，导致明明发送成功的账号被报成「发送私信：OK」失败。
+    status_message = str(parsed.get("status_message") or "")
+    error_code = parsed.get("error_code") or 0
+    extra = parsed.get("extra_info") or {}
+    extra_code = extra.get("status_code") if isinstance(extra, dict) else None
+    if isinstance(extra_code, str) and extra_code.strip().isdigit():
+        extra_code = int(extra_code.strip())
+    risk_code = extra_code if isinstance(extra_code, int) and extra_code >= 1000 else None
+    tolerated = extra_code in (8101, 7174) or error_code in (8101, 7174)
+
+    if not tolerated and (status_message != "OK" or risk_code):
+        detail = status_message or "未知错误"
+        if risk_code:
+            tip = ""
             if isinstance(extra, dict):
                 msg = extra.get("status_msg") or {}
                 content = msg.get("msg_content") or {}
-                extra_tip = content.get("tips") or ""
-            detail = extra_tip or detail
-        tolerated = extra_code in (8101, 7174) or err_code in (8101, 7174)
-        if not tolerated:
-            kind = "auth" if re.search(r"登录|登录态|session", detail, re.I) else "api"
-            code = extra_code if extra_code is not None else err_code
-            raise DouyinApiError(
-                f"{action}：{detail}" + (f"（状态码 {code}）" if code else ""),
-                kind=kind,
-                status_code=code,
-                status_msg=detail,
-            )
+                tip = content.get("tips") or ""
+            detail = tip or detail
+        code = risk_code if risk_code is not None else (extra_code if extra_code is not None else error_code)
+        kind = "risk" if risk_code else ("auth" if re.search(r"登录|登录态|session", detail, re.I) else "api")
+        raise DouyinApiError(
+            f"{action}：{detail}" + (f"（状态码 {code}）" if code else ""),
+            kind=kind,
+            status_code=code,
+            status_msg=detail,
+        )
+    if parsed.get("status_code"):
+        # 成功但 f1 非 0（send 回显 cmd=100 等）：仅作诊断，不判失败
+        logger.debug(
+            f"[DouyinSpark] {action} 成功但 f1={parsed.get('status_code')}，"
+            f"status_message={status_message!r}，已按成功处理"
+        )
     return parsed
 
 

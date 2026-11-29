@@ -171,14 +171,19 @@ async def external_setup_flow(
 
     payload = result.get("payload") or {}
     try:
-        await _save_payload(ev, account_id, payload)
+        created = await _save_payload(ev, account_id, payload)
     except Exception as e:
         logger.error(f"[DouyinSpark] 外置结果写库失败: {e}")
         await bot.send(f"保存失败：{e}")
         return
     name = payload.get("name", "")
     count = len(payload.get("targets") or [])
-    await bot.send(f"账号「{name}」已{'更新' if account_id is not None else '添加'}，保存 {count} 个续火目标。")
+    if created:
+        await bot.send(f"账号「{name}」已添加，保存 {count} 个续火目标。")
+    else:
+        await bot.send(
+            f"账号「{name}」已更新（Cookie 已刷新，别名/模板保持不变），保存 {count} 个续火目标。"
+        )
 
 
 async def _listen_ws(base: str, auth: str) -> Optional[Dict[str, Any]]:
@@ -206,7 +211,8 @@ async def _listen_ws(base: str, auth: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-async def _save_payload(ev: Event, account_id: Optional[int], payload: Dict[str, Any]) -> None:
+async def _save_payload(ev: Event, account_id: Optional[int], payload: Dict[str, Any]) -> bool:
+    """写入外置服务回传的配置；返回是否新建账号（False = 命中已有账号，更新了 Cookie）"""
     name = str(payload.get("name", "")).strip()
     cookies = payload.get("cookies")
     device_id = str(payload.get("device_id", "")).strip()
@@ -219,6 +225,7 @@ async def _save_payload(ev: Event, account_id: Optional[int], payload: Dict[str,
         cookies = [c for c in cookies if c.get("name") != "__dy_device_id"]
         cookies.append({"name": "__dy_device_id", "value": device_id, "domain": ".douyin.com", "path": "/"})
 
+    created = True
     if account_id is not None:
         accounts = await DyAccount.list_accounts(ev.user_id, ev.bot_id)
         account = next((a for a in accounts if a.id == account_id), None)
@@ -230,14 +237,15 @@ async def _save_payload(ev: Event, account_id: Optional[int], payload: Dict[str,
             message_template,
         )
         aid = account_id
+        created = False
     else:
         cookies_str = json.dumps(cookies, ensure_ascii=False)
         # 新增场景：先拿 self_uid，用于后续按 (user, bot, self_uid) 去重
-        # 重复扫码同一抖音号时，第二次写入会替换第一次（不再产生"小柴郡、小柴郡"）
+        # 重复扫码同一抖音号时，第二次写入会更新第一次（不再产生"小柴郡、小柴郡"）
         self_uid = ""
         if cookies:
             self_uid = await _extract_self_uid(cookies)
-        account = await DyAccount.add_account(
+        account, created = await DyAccount.add_account(
             ev.user_id, ev.bot_id, name, cookies_str, message_template, self_uid=self_uid,
         )
         aid = account.id
@@ -260,6 +268,7 @@ async def _save_payload(ev: Event, account_id: Optional[int], payload: Dict[str,
         str(payload.get("email", "")),
         bool(payload.get("success_email_enabled")),
     )
+    return created
 
 
 async def send_setup_link(bot: Bot, ev: Event, url: str, minutes: int, action_text: str) -> bool:

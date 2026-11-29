@@ -11,6 +11,8 @@ from typing import Any, Awaitable, Callable, Optional, Sequence, TypeVar
 
 import httpx
 
+from gsuid_core.logger import logger
+
 from .api import (
     DouyinApiError,
     build_cookie_header,
@@ -126,7 +128,11 @@ async def fetch_init_pages(
                 f"响应解析失败（{error}）；content-type={ct or '?'}；"
                 f"前64字节hex={preview_hex}；前200字节utf8={preview_text!r}"
             )
-            logger.warning(f"[DouyinSpark] {detail}")
+            try:
+                logger.warning(f"[DouyinSpark] {detail}")
+            except Exception:
+                # 诊断日志本身不能吞掉真实错误（曾因 logger 未导入变成 NameError）
+                pass
             raise DouyinApiError(f"拉取会话列表失败：{detail}", kind="parse") from error
         if parsed["self_uid"]:
             self_uid = parsed["self_uid"]

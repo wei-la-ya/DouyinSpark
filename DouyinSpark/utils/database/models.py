@@ -36,22 +36,49 @@ class DyAccount(BaseModel, table=True):
     @with_session
     async def add_account(
         cls, session: AsyncSession, user_id: str, bot_id: str, name: str, cookies: str, message_template: str,
-        self_uid: str = "",
-    ) -> "DyAccount":
-        """新增账号；同 (user_id, bot_id, self_uid) 已存在则就地更新（重复扫码场景）"""
+        self_uid: str = "", cookie_only: bool = False,
+    ) -> tuple["DyAccount", bool]:
+        """新增或更新账号，返回 (账号, 是否新建)。
+
+        去重顺序（同一个抖音号只保留一条，重复添加 = 更新 Cookie，不再报「已存在」）：
+        1. (user_id, bot_id, self_uid) 命中 → 就地更新该行；
+        2. 否则 (user_id, bot_id, name) 命中且旧行 self_uid 为空 → 视为同一账号，更新并补 self_uid。
+
+        cookie_only=True 用于扫码/短信登录入库：只刷新 Cookie 与 self_uid，
+        保留用户自己起的别名、消息模板和已有续火目标。
+        """
+        existing: Optional["DyAccount"] = None
         if self_uid:
-            stmt = select(cls).where(
-                cls.user_id == user_id, cls.bot_id == bot_id, cls.self_uid == self_uid
+            stmt = (
+                select(cls)
+                .where(cls.user_id == user_id, cls.bot_id == bot_id, cls.self_uid == self_uid)
+                .order_by(cls.id)
             )
-            existing = (await session.execute(stmt)).scalar_one_or_none()
-            if existing is not None:
+            existing = (await session.execute(stmt)).scalars().first()
+        if existing is None:
+            stmt = (
+                select(cls)
+                .where(cls.user_id == user_id, cls.bot_id == bot_id, cls.name == name)
+                .order_by(cls.id)
+            )
+            rows = list((await session.execute(stmt)).scalars().all())
+            existing = next((row for row in rows if not row.self_uid), None)
+
+        if existing is not None:
+            existing.cookies = cookies
+            if self_uid:
+                existing.self_uid = self_uid
+            if not cookie_only:
                 existing.name = name
-                existing.cookies = cookies
                 existing.message_template = message_template
-                session.add(existing)
-                await session.flush()
-                await session.refresh(existing)
-                return existing
+            session.add(existing)
+            await session.flush()
+            await session.refresh(existing)
+            if self_uid:
+                # 历史重复行（同 self_uid 多条）一并合并，避免同一抖音号重复续火
+                await cls._drop_duplicates(session, user_id, bot_id, self_uid, keep_id=existing.id)
+            return existing, False
+
         account = cls(
             user_id=user_id, bot_id=bot_id, name=name, cookies=cookies,
             message_template=message_template, self_uid=self_uid,
@@ -59,7 +86,42 @@ class DyAccount(BaseModel, table=True):
         session.add(account)
         await session.flush()
         await session.refresh(account)
-        return account
+        return account, True
+
+    @classmethod
+    async def _drop_duplicates(
+        cls, session: AsyncSession, user_id: str, bot_id: str, self_uid: str, keep_id: int
+    ) -> int:
+        """合并同一抖音号（self_uid 相同）的重复账号行：目标去重并入保留行后删除多余行。
+
+        返回删除的行数。老版本重复扫码会产生同名多行，这里顺手清理。
+        """
+        stmt = (
+            select(cls)
+            .where(cls.user_id == user_id, cls.bot_id == bot_id, cls.self_uid == self_uid)
+            .order_by(cls.id)
+        )
+        rows = list((await session.execute(stmt)).scalars().all())
+        others = [row for row in rows if row.id != keep_id]
+        if not others:
+            return 0
+        keep_sec_uids = set(
+            (await session.execute(select(DyTarget.sec_uid).where(DyTarget.account_id == keep_id))).scalars().all()
+        )
+        for row in others:
+            moved = list(
+                (await session.execute(select(DyTarget).where(DyTarget.account_id == row.id))).scalars().all()
+            )
+            for target in moved:
+                if target.sec_uid in keep_sec_uids:
+                    await session.delete(target)
+                else:
+                    target.account_id = keep_id
+                    session.add(target)
+                    keep_sec_uids.add(target.sec_uid)
+            await session.delete(row)
+        await session.flush()
+        return len(others)
 
     @classmethod
     @with_session
@@ -128,21 +190,50 @@ class DyTarget(BaseIDModel, table=True):
     @classmethod
     @with_session
     async def replace_targets(cls, session: AsyncSession, account_id: int, targets: list[Dict[str, str]]) -> int:
-        """整体替换账号的目标列表（网页配置保存时调用），保留会话信息避免续火时重建会话"""
-        await session.execute(delete(cls).where(cls.account_id == account_id))
-        for t in targets:
-            session.add(cls(
-                account_id=account_id,
-                sec_uid=t["sec_uid"],
-                uid=t.get("uid", ""),
-                nickname=t.get("nickname", ""),
-                unique_id=t.get("unique_id", ""),
-                avatar=t.get("avatar", ""),
-                conversation_id=t.get("conversation_id", ""),
-                conversation_short_id=t.get("conversation_short_id", ""),
-                ticket=t.get("ticket", ""),
-            ))
-        return len(targets)
+        """整体替换账号的目标列表（网页配置保存时调用），保留会话信息避免续火时重建会话。
+
+        已存在的 sec_uid 就地更新：页面没带会话字段（编辑模式只回传昵称/抖音号）时，
+        保留库里旧的 conversation_id / short_id / ticket，不会因为重新添加而丢会话。
+        """
+        rows = list(
+            (await session.execute(select(cls).where(cls.account_id == account_id).order_by(cls.id))).scalars().all()
+        )
+        by_sec_uid: Dict[str, list["DyTarget"]] = {}
+        for row in rows:
+            by_sec_uid.setdefault(row.sec_uid, []).append(row)
+
+        # 同一 sec_uid 只保留第一次出现，避免前端重复勾选写入多行
+        unique: Dict[str, Dict[str, str]] = {}
+        for target in targets:
+            unique.setdefault(target["sec_uid"], target)
+
+        keep: set[str] = set()
+        for sec_uid, target in unique.items():
+            keep.add(sec_uid)
+            group = by_sec_uid.get(sec_uid) or []
+            if group:
+                row = group[0]
+                for duplicate in group[1:]:
+                    await session.delete(duplicate)
+            else:
+                row = cls(account_id=account_id, sec_uid=sec_uid)
+                session.add(row)
+            row.uid = target.get("uid", "") or row.uid
+            row.nickname = target.get("nickname", "") or row.nickname
+            row.unique_id = target.get("unique_id", "") or row.unique_id
+            row.avatar = target.get("avatar", "") or row.avatar
+            row.conversation_id = target.get("conversation_id", "") or row.conversation_id
+            row.conversation_short_id = target.get("conversation_short_id", "") or row.conversation_short_id
+            row.ticket = target.get("ticket", "") or row.ticket
+            session.add(row)
+
+        for sec_uid, group in by_sec_uid.items():
+            if sec_uid in keep:
+                continue
+            for row in group:
+                await session.delete(row)
+        await session.flush()
+        return len(keep)
 
     @classmethod
     @with_session
